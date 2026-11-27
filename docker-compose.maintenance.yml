@@ -1,0 +1,29 @@
+# 503 maintenance page for the cutover window. Answers every request for the production
+# host with HTTP 503 (+ Retry-After) while nexa-app-prod and nexa-worker-prod are stopped.
+#   up  : docker compose -f docker-compose.maintenance.yml up -d     (AFTER `docker stop nexa-app-prod`;
+#         the priority below makes it win over nexa-app-prod's router even if both are up)
+#   down: docker compose -f docker-compose.maintenance.yml down      (BEFORE reopening / starting the app)
+name: nexa-maintenance
+services:
+  maintenance:
+    image: nginx:1.27-alpine
+    container_name: nexa-maintenance
+    restart: "no"
+    mem_limit: 32m
+    volumes:
+      - ./scripts/maintenance/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./scripts/maintenance/maintenance.html:/usr/share/nginx/html/maintenance.html:ro
+    networks:
+      - hosting
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=hosting"
+      - "traefik.http.routers.nexa-maintenance.rule=Host(`nexa-inventory.zunkireelabs.com`)"
+      - "traefik.http.routers.nexa-maintenance.priority=1000"
+      - "traefik.http.routers.nexa-maintenance.entrypoints=websecure"
+      - "traefik.http.routers.nexa-maintenance.tls=true"
+      - "traefik.http.routers.nexa-maintenance.tls.certresolver=letsencrypt"
+      - "traefik.http.services.nexa-maintenance.loadbalancer.server.port=80"
+networks:
+  hosting:
+    external: true

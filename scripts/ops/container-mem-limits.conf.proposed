@@ -1,0 +1,19 @@
+# PROPOSED additions for /home/vps-management/container-mem-limits.conf (NOT applied)
+# FORMAT UNVERIFIED: the existing file and enforce-mem-limits.sh are on the VPS and nothing in
+# this repo describes their parsing, so the line format below is a guess. Copy the format of an
+# existing line before applying.
+#
+# Evidence (lead's read-only VPS measurements, 2026-11-27, after the worker was restarted):
+#   nexa-app-prod     ~273 MiB steady
+#   nexa-worker-prod   986 MiB while catching up a 4-day task backlog (may settle lower)
+#   server available RAM ~1.1 GB
+# These are ceilings (OOM-kill thresholds), not reservations. Expected steady state is roughly
+# pg ~100M + app ~275M + worker ~250-300M, but the worst-case sum of the ceilings below
+# (384+512+768 = 1664M) EXCEEDS the 1.1 GB available, so all three peaking together would OOM.
+# Re-measure before applying: `docker stats --no-stream` several times over 24h once the worker
+# backlog is gone, then set limit = ~1.5 x the observed peak and keep the sum under free RAM.
+#
+# name              limit
+pg-shared           384m    # also set as mem_limit in docker-compose.prod.yml
+nexa-app-prod       512m    # proposed; not in compose yet
+nexa-worker-prod    768m    # proposed; likely too high for the steady state; not in compose yet

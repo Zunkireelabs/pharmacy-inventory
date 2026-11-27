@@ -5,7 +5,28 @@
 #  - Redis cache: InvenTree otherwise re-reads its settings from the (remote)
 #    database on every request
 #  - 2 gunicorn workers x 4 threads: bounds the number of long-lived database
-#    connections to the Supabase pooler
+#    connections (sized against pg-shared max_connections=50)
+#
+# Database: ALL INVENTREE_DB_* vars (HOST/PORT/USER/NAME/OPTIONS/PASSWORD) live in
+# .env.local, deliberately NOT here, so a rollback is a one-file swap. The local
+# Postgres needs INVENTREE_DB_HOST=pg-shared and INVENTREE_DB_OPTIONS={"sslmode":"disable"}
+# (see .env.example). The app connects as the NON-superuser `nexa_app`; the superuser
+# `nexa_admin` is for ops (backup/restore) only. pg-shared reads its passwords from .env.pg
+# (gitignored); INVENTREE_DB_PASSWORD in .env.local must equal NEXA_APP_PASSWORD in .env.pg.
+#
+# Image: pinned by DIGEST by default (exactly what ran on the VPS at cutover time =
+# tag main-f00287079e72667c6aed14562aa6ab8ab484bbf9), overridable with NEXA_IMAGE.
+# deploy.yml is workflow_dispatch-only, so nothing deploys automatically. Until Stage 2
+# rewrites it to export NEXA_IMAGE=...:main-<sha>, a manual "Deploy to Production" run
+# will NOT update the code and must not be used for releases. Release by hand:
+#   NEXA_IMAGE=ghcr.io/zunkireelabs/pharmacy-inventory:main-<sha> \
+#     docker compose -f docker-compose.prod.yml up -d
+#
+# Project name is fixed so volume/network names never depend on the directory name.
+name: nexa-inventory
+
+x-nexa-image: &nexa-image ${NEXA_IMAGE:-ghcr.io/zunkireelabs/pharmacy-inventory@sha256:192a7752f6e13849df7f33cb3096d057d774621a45df206254c7e041e45de656}
+
 x-nexa-env: &nexa-env
   INVENTREE_CACHE_ENABLED: "True"
   INVENTREE_CACHE_HOST: nexa-cache
@@ -13,6 +34,34 @@ x-nexa-env: &nexa-env
   INVENTREE_GUNICORN_WORKERS: "2"
 
 services:
+  pg-shared:
+    # Pinned to minor 17.11 (the version of the source DB on hosted Supabase). Tag pin, not a
+    # digest: bump it deliberately, and only within major 17 (a major upgrade needs dump/restore).
+    image: postgres:17.11
+    container_name: pg-shared
+    restart: unless-stopped
+    env_file:
+      - .env.pg
+    # RAM is the VPS limit: cap the container and the server settings together.
+    # max_connections=50: 2 gunicorn x 4 threads + 4 background workers + headroom.
+    command: ["postgres", "-c", "max_connections=50", "-c", "shared_buffers=128MB"]
+    mem_limit: 384m
+    # no `ports:` on purpose: reachable only on nexa_internal (use an SSH tunnel
+    # + docker exec for admin access)
+    volumes:
+      - nexa_pg_data:/var/lib/postgresql/data
+      # Runs ONCE, on first init of an empty data dir: creates the non-superuser app role
+      # nexa_app and database nexa_nexa (password from NEXA_APP_PASSWORD in .env.pg).
+      - ./scripts/pg-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - nexa_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
   nexa-cache:
     image: redis:7-alpine
     container_name: nexa-cache
@@ -29,11 +78,13 @@ services:
       start_period: 10s
 
   nexa-app-prod:
-    image: ghcr.io/zunkireelabs/pharmacy-inventory:main
+    image: *nexa-image
     container_name: nexa-app-prod
     restart: unless-stopped
     depends_on:
       nexa-cache:
+        condition: service_healthy
+      pg-shared:
         condition: service_healthy
     env_file:
       - .env.local
@@ -63,7 +114,7 @@ services:
       start_period: 60s
 
   nexa-worker-prod:
-    image: ghcr.io/zunkireelabs/pharmacy-inventory:main
+    image: *nexa-image
     container_name: nexa-worker-prod
     command: invoke worker
     restart: unless-stopped
@@ -72,7 +123,11 @@ services:
         condition: service_healthy
     env_file:
       - .env.local
-    environment: *nexa-env
+    environment:
+      <<: *nexa-env
+      # The app container is the only one that migrates (apps.py and
+      # tasks.check_for_migrations would otherwise race in both containers).
+      INVENTREE_AUTO_UPDATE: "False"
     volumes:
       - nexa_data:/home/inventree/data
     networks:
@@ -91,4 +146,9 @@ networks:
   nexa_internal:
 
 volumes:
+  # Existing production data volume. External so a wrong compose project name can
+  # never silently create an empty one. Local runs: docker volume create nexa-inventory_nexa_data
   nexa_data:
+    external: true
+    name: nexa-inventory_nexa_data
+  nexa_pg_data:
