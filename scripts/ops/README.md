@@ -9,16 +9,22 @@ variables with the defaults below, and never contain secrets.
 | `backup-nexa.sh db` | `pg_dump -Fc --schema=public --no-owner --no-acl` of `nexa_nexa`, verifies the archive with `pg_restore -l`, retention 7 days |
 | `backup-nexa.sh data` | `tar.gz` of volume `nexa-inventory_nexa_data` excluding `static/` (regenerable, 400+ MB) |
 | `restore-test.sh [dump]` | restores a dump into scratch DB `nexa_restore_test` owned by non-superuser `nexa_app`, compares exact row counts and sequences with live, drops the scratch DB |
+| `snap.sql` | Read-only structural snapshot (exact row counts per public table, sequences, index/constraint counts, extensions) for the hosted-vs-new comparison; proven on hosted and on a rehearsal Postgres |
+| `smoke-test.sh` | UNTESTED. Read-only cutover smoke test through the Docker network: health, 0 pending migrations, counts vs `EXPECT_PARTS/EXPECT_STOCK_ITEMS/EXPECT_BILLS`, a bill-detail print payload, the expiry report, worker heartbeat |
+| `ram-watch.sh` | UNTESTED. Polls available RAM during the worker start and stops the container below `ABORT_BELOW_MB` (default 300) |
 | `check-health.sh` | logs `ALERT` lines for unhealthy containers, stale db backup, disk > 80%, stale off-site copy (only if configured) |
 
 Backups are owner-only: `umask 077`, directory `chmod 700`, files `chmod 600` (they contain
 all pharmacy data and `secret_key.txt`).
 
 ## Install cron (root crontab, `crontab -e`)
+The VPS already runs crm-backup.sh at 02:30 and otel-backup.sh at 02:45 (UTC), and prune-images.sh at
+04:37 and 16:37, so the nightly data backup is placed at 03:20 to avoid piling onto those.
+
 ```
 # db backup every 6h (RPO up to 6h), nightly data backup, health every 10 min, weekly restore test
 15 */6 * * *  /root/devprojects/nexa-inventory/scripts/ops/backup-nexa.sh db   >> /root/backups/nexa/cron.log 2>&1
-30 2 * * *    /root/devprojects/nexa-inventory/scripts/ops/backup-nexa.sh data >> /root/backups/nexa/cron.log 2>&1
+20 3 * * *    /root/devprojects/nexa-inventory/scripts/ops/backup-nexa.sh data >> /root/backups/nexa/cron.log 2>&1
 */10 * * * *  /root/devprojects/nexa-inventory/scripts/ops/check-health.sh
 45 3 * * 0    /root/devprojects/nexa-inventory/scripts/ops/restore-test.sh     >> /root/backups/nexa/restore-test.log 2>&1
 ```
@@ -49,6 +55,7 @@ not decided; until it is, someone has to read the log.
 
 ## Memory limits
 `container-mem-limits.conf.proposed` holds proposed lines for `/home/vps-management/container-mem-limits.conf`.
-Its format is UNVERIFIED (that file is on the VPS). To apply: open the real file, copy the format of an
-existing line, add the `pg-shared` line (it must equal `mem_limit` in docker-compose.prod.yml), and leave the
-app and worker lines out until they are re-measured as described in the proposal.
+Its format is VERIFIED against the real file on the VPS (`<container-name>  <limit>`). enforce-mem-limits.sh
+ignores containers that are not named in the conf, and re-applies the conf value to named ones, so every value
+must equal `mem_limit` in docker-compose.prod.yml. To apply at cutover: append the block to the real file (back
+it up first, as the existing .bak-YYYY-MM-DD files show).
