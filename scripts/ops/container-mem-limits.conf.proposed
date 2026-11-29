@@ -1,19 +1,18 @@
-# PROPOSED additions for /home/vps-management/container-mem-limits.conf (NOT applied)
-# FORMAT UNVERIFIED: the existing file and enforce-mem-limits.sh are on the VPS and nothing in
-# this repo describes their parsing, so the line format below is a guess. Copy the format of an
-# existing line before applying.
+# PROPOSED additions for /home/vps-management/container-mem-limits.conf (NOT applied).
+# Format VERIFIED on the VPS (2026-11-29): `<container-name>  <limit>` (m or g suffix), one per
+# line, `#` comments allowed. enforce-mem-limits.sh (root cron, every 10 min) only touches
+# containers NAMED in this file; unknown containers (e.g. rehearsal-pg) are ignored. If a
+# running container's HostConfig.Memory differs from the line, it runs `docker update --memory`.
+# => the values below MUST equal mem_limit in docker-compose.prod.yml, or the conf wins.
+# Header convention in that file: limits are CEILINGS (~2-3x observed usage), not targets.
 #
-# Evidence (lead's read-only VPS measurements, 2026-11-27, after the worker was restarted):
-#   nexa-app-prod     ~273 MiB steady
-#   nexa-worker-prod   986 MiB while catching up a 4-day task backlog (may settle lower)
-#   server available RAM ~1.1 GB
-# These are ceilings (OOM-kill thresholds), not reservations. Expected steady state is roughly
-# pg ~100M + app ~275M + worker ~250-300M, but the worst-case sum of the ceilings below
-# (384+512+768 = 1664M) EXCEEDS the 1.1 GB available, so all three peaking together would OOM.
-# Re-measure before applying: `docker stats --no-stream` several times over 24h once the worker
-# backlog is gone, then set limit = ~1.5 x the observed peak and keep the sum under free RAM.
+# Measured on the VPS 2026-11-29: nexa-app-prod 340 MiB steady (no limit set today),
+# nexa-worker-prod 28 MiB idle (986 MiB while replaying a 4-day backlog, per the lead),
+# pg-shared ~37 MiB idle on an empty DB (rehearsal), expected ~100-150 MiB with data.
+# Server available RAM at the time: 1466-1992 MB, swap 2971/4095 MB used.
 #
-# name              limit
-pg-shared           384m    # also set as mem_limit in docker-compose.prod.yml
-nexa-app-prod       512m    # proposed; not in compose yet
-nexa-worker-prod    768m    # proposed; likely too high for the steady state; not in compose yet
+# --- added <date of cutover> -- nexa-inventory moves to local Postgres (pg-shared)
+pg-shared                           384m
+nexa-app-prod                       768m
+nexa-worker-prod                    512m
+nexa-cache                          128m

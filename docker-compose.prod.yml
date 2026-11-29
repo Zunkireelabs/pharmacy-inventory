@@ -65,6 +65,7 @@ services:
   nexa-cache:
     image: redis:7-alpine
     container_name: nexa-cache
+    mem_limit: 128m   # equal to the conf line; measured 4.6 MiB
     # in-memory only: it is a cache, nothing here needs to survive a restart
     command: redis-server --save "" --appendonly no
     restart: unless-stopped
@@ -81,6 +82,10 @@ services:
     image: *nexa-image
     container_name: nexa-app-prod
     restart: unless-stopped
+    # Ceiling (~2.2x the 340 MiB measured on the VPS), not a target. Must equal the line in
+    # /home/vps-management/container-mem-limits.conf, or enforce-mem-limits.sh (every 10 min)
+    # re-applies the conf value over this one.
+    mem_limit: 768m
     depends_on:
       nexa-cache:
         condition: service_healthy
@@ -118,6 +123,10 @@ services:
     container_name: nexa-worker-prod
     command: invoke worker
     restart: unless-stopped
+    # Ceiling for the image-default 4 background workers. NOT measured with a purged queue
+    # (28 MiB when idle, 986 MiB was seen while it replayed a 4-day backlog). Keep equal to the
+    # conf line; if the worker is OOM-killed after cutover, raise this and the conf line together.
+    mem_limit: 512m
     depends_on:
       nexa-app-prod:
         condition: service_healthy
