@@ -41,41 +41,95 @@ Then check `https://nexa-inventory.zunkireelabs.com/api/system/health/` returns 
 - Create the client accounts (owner, pharmacist) and remove the development `admin`.
 - Before real use: move Supabase from Free to Pro (Free pauses after inactivity, no backups).
 
-## 6. DRAFT: cutover and rollback (hosted Supabase -> local `pg-shared`)
-Not yet executed. Needs the owner's explicit go and an announced 10-20 minute window.
-The image defaults to a pinned digest in `docker-compose.prod.yml` (the build of commit
-`f002870`, tag `main-f00287079e72667c6aed14562aa6ab8ab484bbf9`), overridable with `NEXA_IMAGE`.
-`deploy.yml` is `workflow_dispatch`-only, so nothing deploys automatically. Until Stage 2
-rewrites it to export `NEXA_IMAGE=...:main-<sha>`, a manual "Deploy to Production" run will NOT
-update the code and must not be used for releases. Release by hand on the VPS:
-`NEXA_IMAGE=ghcr.io/zunkireelabs/pharmacy-inventory:main-<sha> docker compose -f docker-compose.prod.yml up -d`.
+## 6. Cutover pack: hosted Supabase -> local `pg-shared` (same domain, same containers, same image)
+Goal: nothing changes for users except where the database lives. Changes in this branch versus the live setup:
+the database host (Supabase pooler -> `pg-shared`), memory ceilings (app 768m, worker 512m, cache 128m, pg 384m), a
+`pg-shared` container, the stale-queue purge, and `INVENTREE_AUTO_UPDATE=False` on the worker (the app migrates). The
+image is the live pinned digest (no Dockerfile/src/plugin change; `git diff f002870..HEAD` shows compose, scripts, env, docs only).
+Deliberately NOT in this cutover: `INVENTREE_BACKGROUND_WORKERS` (image default stays) and DB keepalive/timeout options
+(never tested against a real Postgres).
 
-Prerequisites: `.env.pg` exists next to the compose file (chmod 600; see `.env.example`: superuser
-`nexa_admin` for ops, and `NEXA_APP_PASSWORD`, which must equal `INVENTREE_DB_PASSWORD`; the app
-connects as the non-superuser `nexa_app`, created by `scripts/pg-init` on the first start of an empty volume); volume `nexa-inventory_nexa_data` exists (it already does on the VPS);
-backups cron installed (`scripts/ops/README.md`); a full safety dump of the hosted DB saved as a file.
+### Delivery: an exact commit, never a working tree
+On the Mac the tree must be clean (`git status --short` empty). Then:
+```
+SHA=<full sha>   # recorded in the go message
+git archive $SHA | ssh kangchenjunga "mkdir -p /root/cutover/$SHA && tar -x -C /root/cutover/$SHA"
+```
+On the VPS, compose runs from `/root/cutover/$SHA` with the project name fixed, so volumes, network and container names are
+the live ones; the live env files stay the single source (symlinked), and nothing is checked out or pulled in
+`/root/devprojects/nexa-inventory`:
+```
+SHA=<full sha>; LIVE=/root/devprojects/nexa-inventory; CUT=/root/cutover/$SHA
+DC="docker compose -p nexa-inventory -f $CUT/docker-compose.prod.yml"
+ln -s $LIVE/.env.local $CUT/.env.local; ln -s $LIVE/.env.pg $CUT/.env.pg
+```
+`deploy.yml` is `workflow_dispatch`-only, so nothing fires on a push. WARNING: after cutover `.env.local` points to `pg-shared`,
+which the OLD compose in the live checkout does not define. Until main contains the new compose AND the live checkout has been
+updated, nobody may run the "Deploy to Production" workflow or `docker compose` from the live checkout (the app would boot against a
+host that does not exist). After success: merge the branch to main properly (the owner's decision), then update the live checkout.
 
-Cutover:
-1. `cp -p .env.local .env.local.hosted-backup && chmod 600 .env.local .env.local.hosted-backup .env.pg`
-   (this copy IS the rollback; all three files hold passwords).
-2. `docker compose -f docker-compose.maintenance.yml up -d` (nginx answering HTTP 503 for the
-   same Host, Traefik priority 1000), then `docker stop nexa-app-prod nexa-worker-prod` (writes frozen).
-   Verify: `curl -si https://nexa-inventory.zunkireelabs.com/ | head -1` shows 503.
-3. Start only the database: `docker compose -f docker-compose.prod.yml up -d pg-shared`.
-4. From a `postgres:17` container: `pg_dump --schema=public --no-owner --no-acl -Fc` the hosted DB
-   (settings from `.env.local.hosted-backup`), then restore into `nexa_nexa` as `nexa_app` with `--no-owner --no-acl --exit-on-error`.
-   A `--schema=public` dump contains `CREATE SCHEMA public`, which fails in any fresh database, so
-   leave exactly that entry out: `pg_restore -l dump | grep -v ' SCHEMA - public ' > list` and restore
-   with `-L list` (this is what `scripts/ops/restore-test.sh` does, proven with zero tolerated errors).
-5. Compare exact row counts per table and sequences with the hosted DB. Stop if anything differs.
-6. Edit `.env.local` to the local template in `.env.example` (host `pg-shared`, user `nexa`,
-   name `nexa_nexa`, `sslmode` disable), then `docker compose -f docker-compose.prod.yml up -d`.
-7. Read-only smoke test (login, stock, bill print, expiry report) on the app BEFORE reopening, then
-   `docker compose -f docker-compose.maintenance.yml down` to remove the 503 page.
+### Credentials: created on the VPS, never printed
+```
+umask 077; cd $LIVE
+cp -p .env.local .env.local.hosted-backup                       # the rollback copy
+APP_PW=$(openssl rand -hex 24); ADMIN_PW=$(openssl rand -hex 24)
+printf 'POSTGRES_USER=nexa_admin\nPOSTGRES_DB=postgres\nPOSTGRES_PASSWORD=%s\nNEXA_APP_PASSWORD=%s\n' "$ADMIN_PW" "$APP_PW" > .env.pg
+grep -vE '^INVENTREE_DB_(ENGINE|NAME|HOST|PORT|USER|PASSWORD|OPTIONS)=' .env.local.hosted-backup > .env.local.new
+printf 'INVENTREE_DB_ENGINE=postgresql\nINVENTREE_DB_NAME=nexa_nexa\nINVENTREE_DB_HOST=pg-shared\nINVENTREE_DB_PORT=5432\nINVENTREE_DB_USER=nexa_app\nINVENTREE_DB_PASSWORD=%s\nINVENTREE_DB_OPTIONS={"sslmode":"disable"}\n' "$APP_PW" >> .env.local.new
+unset APP_PW ADMIN_PW; chmod 600 .env.pg .env.local.new .env.local.hosted-backup
+diff <(cut -d= -f1 .env.local.hosted-backup | sort) <(cut -d= -f1 .env.local.new | sort) && echo "same variable names"
+```
+(`INVENTREE_DB_CONN_MAX_AGE` and every other variable carry over unchanged.) Also build a temporary hosted-read env from the backup
+copy (`PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE`, `PGSSLMODE=require`) in `/root/cutover/hosted.env`, mode 600, passed only with
+`docker run --env-file`, and shred it at the end.
 
-Rollback:
-- Before reopening to users: `cp .env.local.hosted-backup .env.local` and restart app + worker.
-  No data is lost; hosted Supabase was never written to.
-- After real sales exist on the new DB: roll-forward only (restore from `/root/backups/nexa`).
-  Keep hosted Supabase untouched as the pre-cutover snapshot for about 7 days; old containers
-  stay stopped, not deleted, until then.
+### Order of operations (plan 20 min; expect 8-12). ABORT before reopening = roll back as below, at once.
+0. (2 min) Preflight, read-only. `free -m` (abort under 300 MB available), `df -h /` (abort over 85%), live health 200, container IDs
+   and StartedAt noted, `ls /root/cutover/$SHA` matches the sha. ABORT: nothing changed yet, just stop.
+1. (2 min) Safety dump BEFORE anything is frozen: `pg_dump -Fc` of hosted to `/root/backups/nexa/hosted-precutover-<ts>.dump`
+   (dir 700, file 600; postgres:17.11 container, `--env-file`). ABORT if rc is not 0 or `pg_restore -l` shows fewer than 100 `TABLE DATA`
+   entries (rehearsal: 164). Nothing is changed yet.
+2. (1 min) Freeze. 503 page FIRST: `docker compose -f $CUT/docker-compose.maintenance.yml up -d`; `curl -si https://nexa-inventory.zunkireelabs.com/ | head -1`
+   must show 503. Then check for sales in progress (hosted, read-only): `select usename, state, count(*) from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid() group by 1,2`
+   and wait until no `active` nexa session remains (a bill is one transaction: it is either in the final dump or not saved).
+   Then `docker stop nexa-worker-prod nexa-app-prod` (10 s grace). ABORT (rollback R0: start the app again, remove the 503 page) if the page does
+   not answer 503, or a session is still `active` after 3 minutes.
+3. (1 min) Take the hosted snapshot with writes frozen: `psql -qAt -f scripts/ops/snap.sql` against hosted -> `/root/cutover/hosted-snap.txt`.
+   Note the three counts for the smoke test: `awk '$1=="part_part"{print $2}'`, `stock_stockitem`, `nexa_inventory_salebill`.
+4. (1 min) `$DC up -d pg-shared`; wait for healthy. ABORT if not healthy in 2 minutes or `nexa_app` / `nexa_nexa` do not exist.
+5. (1.5 min) Final dump and restore. `pg_dump --schema=public --no-owner --no-acl -Fc` of hosted to `/root/backups/nexa/hosted-public-<ts>.dump`; restore into
+   `nexa_nexa` as `nexa_app`: `pg_restore -l dump | grep -v ' SCHEMA - public ' > list`, then `pg_restore -U nexa_app -d nexa_nexa --no-owner --no-acl --exit-on-error -L list dump`
+   inside the pg-shared container; then `ANALYZE`. ABORT on any error (rehearsal: restore 2.5 s, zero errors) or a dump under 500 KB (rehearsal: 1.1 MB).
+6. (0.5 min) Compare, writes frozen: `psql -qAt -f scripts/ops/snap.sql` on the new DB as `nexa_app` -> `new-snap.txt`, then
+   `diff <(sed -n '/== public tables/,$p' hosted-snap.txt) <(sed -n '/== public tables/,$p' new-snap.txt) && echo IDENTICAL`.
+   Every table count, sequence, index count and constraint count must be IDENTICAL, with no tolerance. ABORT on any output from diff.
+7. (instant) `TRUNCATE django_q_ormq;` in the NEW database only (`docker exec pg-shared psql -U nexa_app -d nexa_nexa -c 'TRUNCATE django_q_ormq'`).
+   Hosted keeps its copy. ABORT if it errors.
+8. (3 min) `mv $LIVE/.env.local.new $LIVE/.env.local`; `$DC up -d` (recreates app, worker and cache; the worker starts only after the app is healthy). In a second
+   terminal `$CUT/scripts/ops/ram-watch.sh 600` (stops the worker below 300 MB available). Expect `There are 0 pending migrations` in `docker logs nexa-app-prod`.
+   NOTHING about this boot has been tested before this moment (no Mac or rehearsal boot), so it is a real gate. ABORT if the app is not healthy in 5 minutes,
+   it logs pending migrations or a database error, or ram-watch trips (exit 1).
+9. (2 min) Smoke test, still behind the 503 page:
+   `EXPECT_PARTS=<n> EXPECT_STOCK_ITEMS=<n> EXPECT_BILLS=<n> $CUT/scripts/ops/smoke-test.sh` with the counts from step 3. Part, stock and bill counts must equal the
+   hosted snapshot taken with writes frozen. smoke-test.sh is UNTESTED: if it fails on its own mechanics rather than on a count, repeat its checks by hand
+   (health URL through the Docker network, counts via `manage.py shell`) before deciding. ABORT on any count mismatch or any failed check.
+10. (0.5 min) ROLLBACK DECISION POINT. Reopen only if steps 0-9 all passed: `docker compose -f $CUT/docker-compose.maintenance.yml down`; the public URL must return 200 and
+    `docker logs` must show no database errors. After this point rollback is roll-forward only (see below).
+11. After: `$CUT/scripts/ops/backup-nexa.sh all`, then `restore-test.sh`; shred `/root/cutover/hosted.env`; keep every dump; leave hosted Supabase untouched for about 7 days.
+
+### Rollback (exact commands), valid until step 10
+R0 (steps 0-3, app only stopped): `docker start nexa-app-prod nexa-worker-prod` (they were never recreated), then `docker compose -f $CUT/docker-compose.maintenance.yml down`; about 1 minute.
+R1 (steps 4-10, containers possibly recreated), about 2-3 minutes:
+```
+$DC stop nexa-worker-prod nexa-app-prod
+cp -p $LIVE/.env.local.hosted-backup $LIVE/.env.local
+$DC up -d --no-deps nexa-app-prod nexa-worker-prod
+# healthy? then: docker compose -f $CUT/docker-compose.maintenance.yml down ; curl the public URL (200)
+docker exec nexa-app-prod printenv INVENTREE_DB_HOST      # the pooler host, not pg-shared
+```
+Hosted Supabase was never written to, so no data is lost. After reopening (step 10) and once any real sale exists on the new database, rolling back to hosted
+would lose that sale: from then on only roll forward (fix on `pg-shared`, restore from `/root/backups/nexa`).
+
+### Notice for the shop (optional: the owner says nobody is using the system right now)
+English: "Nexa Inventory will be unavailable for about 10-20 minutes for maintenance. Please do not enter sales during this time."
+Nepali: "नेक्सा इन्भेन्टरी मर्मतका लागि करिब १०-२० मिनेट बन्द रहनेछ। कृपया यस अवधिमा बिक्री प्रविष्ट नगर्नुहोस्।"
