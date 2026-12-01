@@ -66,6 +66,9 @@ jobs:
           pip install -r src/backend/requirements.txt -r src/backend/requirements-dev.txt   # dev set holds the test runner (django-slowtests)
           pip install "psycopg[binary,pool]==3.3.4"   # same Postgres driver (and version) as the production image
           pip install -e nexa_inventory_plugin
+      - name: Migrate the CI database (the plugin registry reads the plugin table at startup)
+        working-directory: inventree-src
+        run: python3 src/backend/InvenTree/manage.py migrate --noinput
       - name: Run tests
         working-directory: inventree-src
         run: python3 src/backend/InvenTree/manage.py test nexa_inventory -v 2
