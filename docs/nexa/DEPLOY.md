@@ -31,8 +31,7 @@ Copy `.env.example` and fill in:
 Create an environment named `production` if the workflow asks for it.
 
 ## 4. First deploy
-Actions > "Deploy to Production" > Run workflow (it is manual until you restore the
-`push: branches: [main]` trigger at the top of `.github/workflows/deploy.yml`).
+A push to main deploys automatically (section 7), or run it by hand: Actions > "Deploy to Production" > Run workflow.
 Then check `https://nexa-inventory.zunkireelabs.com/api/system/health/` returns 200.
 
 ## 5. After the first start
@@ -63,7 +62,8 @@ SHA=<full sha>; LIVE=/root/devprojects/nexa-inventory; CUT=/root/cutover/$SHA
 DC="docker compose -p nexa-inventory -f $CUT/docker-compose.prod.yml"
 ln -s $LIVE/.env.local $CUT/.env.local; ln -s $LIVE/.env.pg $CUT/.env.pg
 ```
-`deploy.yml` is `workflow_dispatch`-only, so nothing fires on a push. WARNING: after cutover `.env.local` points to `pg-shared`,
+(Superseded: `deploy.yml` now deploys on push to main. This cutover is done by hand, from a branch, and must happen BEFORE the
+auto-deploy workflow reaches main.) WARNING: after cutover `.env.local` points to `pg-shared`,
 which the OLD compose in the live checkout does not define. Until main contains the new compose AND the live checkout has been
 updated, nobody may run the "Deploy to Production" workflow or `docker compose` from the live checkout (the app would boot against a
 host that does not exist). After success: merge the branch to main properly (the owner's decision), then update the live checkout.
@@ -145,3 +145,23 @@ While production doubles as the test environment (test purchases only, nobody el
 6. Run the plugin tests in CI, not on a laptop (they need a Postgres that can create a temporary database).
 7. Backups are on the same host only (no off-site target yet). `smoke-test.sh` and `ram-watch.sh` were run on the VPS on 2026-12-01 and work, but they only check what they check: they do not replace a fresh backup.
 8. Once real stock and sales go in, stop using production for tests and set up a staging environment.
+
+### Auto-deploy on push to main
+`.github/workflows/deploy.yml` runs on every push to main that changes `inventree-src/**`, `docker-compose.prod.yml`, `scripts/ops/**`
+or the workflow itself (docs-only pushes do nothing). No approval step: the `production` environment has no protection rules.
+1. `test`: plugin tests against a Postgres service container. A failure stops everything.
+2. `build-push`: image built in Actions, tagged `main-<sha>` only (`:main` is no longer overwritten), digest captured.
+3. `deploy`: `git archive <sha>` to `/root/cutover/<sha>` (the old live checkout is never touched; only `.env.local` / `.env.pg` are
+   symlinked from it), then `scripts/ops/deploy-remote.sh` from that same commit:
+   preflight (>= 300 MB available, disk <= 85%, app healthy: aborts with nothing changed) -> pull the image -> `backup-nexa.sh db`
+   -> record part/stock/bill counts -> `compose up -d` with `NEXA_IMAGE=<repo>@<digest>` -> wait healthy -> `smoke-test.sh`
+   -> keep the 3 newest `/root/cutover/<sha>` folders.
+   Any failure after the containers were touched rolls back to the previous image reference and the run turns red.
+4. `health-check`: the public health URL must return 200.
+
+Limits to know:
+- An image rollback does not undo migrations (the app runs them on start). The backup taken in step 3 is the recovery for that.
+- The smoke test compares counts taken just before the deploy, so a sale entered during the ~2 minutes of a deploy can fail it and trigger a rollback.
+- The deploy briefly restarts the app and worker (no maintenance page).
+- Backups are still on the same host only.
+- Prerequisite: the new compose and the cutover to `pg-shared` must be on main before this workflow is. Merging it onto the old compose would boot the app against a host that does not exist.

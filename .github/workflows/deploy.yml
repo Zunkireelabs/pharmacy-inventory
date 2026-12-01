@@ -1,12 +1,21 @@
 name: Deploy to Production
 
-# Manual-only until the server is prepared (see docs/nexa/DEPLOY.md) and
-# the VPS_HOST / VPS_USER / VPS_SSH_KEY secrets exist. Then re-enable:
-#   push:
-#     branches: [main]
+# Push to main deploys automatically, but only when something that runs in production changed
+# (docs-only pushes do nothing). Never builds on the VPS: the image is built here, the VPS pulls
+# it by digest. The exact commit is delivered to /root/cutover/<sha> and scripts/ops/deploy-remote.sh
+# (from that same commit) does preflight, backup, deploy, smoke test and automatic rollback.
+# See docs/nexa/DEPLOY.md section 7.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "inventree-src/**"
+      - "docker-compose.prod.yml"
+      - "scripts/ops/**"
+      - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
+# One deploy at a time, and never cancel one halfway.
 concurrency:
   group: deploy-production
   cancel-in-progress: false
@@ -15,13 +24,59 @@ env:
   IMAGE: ghcr.io/zunkireelabs/pharmacy-inventory
 
 jobs:
+  test:
+    name: Plugin tests
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: inventree
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      INVENTREE_DB_ENGINE: postgresql
+      INVENTREE_DB_NAME: inventree
+      INVENTREE_DB_USER: postgres
+      INVENTREE_DB_PASSWORD: postgres
+      INVENTREE_DB_HOST: localhost
+      INVENTREE_DB_PORT: "5432"
+      INVENTREE_MEDIA_ROOT: ${{ github.workspace }}/_ci/media
+      INVENTREE_STATIC_ROOT: ${{ github.workspace }}/_ci/static
+      INVENTREE_BACKUP_DIR: ${{ github.workspace }}/_ci/backup
+      INVENTREE_SITE_URL: http://localhost:8000
+      INVENTREE_PLUGIN_TESTING_SETUP: "True"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: inventree-src/src/backend/requirements.txt
+      - name: System libraries (PDF rendering)
+        run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libgdk-pixbuf-2.0-0
+      - name: Install
+        working-directory: inventree-src
+        run: |
+          mkdir -p "$INVENTREE_MEDIA_ROOT" "$INVENTREE_STATIC_ROOT" "$INVENTREE_BACKUP_DIR"
+          pip install -r src/backend/requirements.txt
+          pip install -e nexa_inventory_plugin
+      - name: Run tests
+        working-directory: inventree-src
+        run: python3 src/backend/InvenTree/manage.py test nexa_inventory -v 2
+
   build-push:
     name: Build & Push Image
+    needs: test
     runs-on: ubuntu-latest
-    environment: production
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -31,63 +86,60 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push
+      - name: Build and push (tag main-<sha> only; the VPS pulls by digest)
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: ./inventree-src
           file: ./inventree-src/Dockerfile.prod
           target: production
           push: true
-          tags: |
-            ${{ env.IMAGE }}:main
-            ${{ env.IMAGE }}:main-${{ github.sha }}
+          tags: ${{ env.IMAGE }}:main-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   deploy:
     name: Deploy
-    runs-on: ubuntu-latest
     needs: build-push
+    runs-on: ubuntu-latest
     environment: production
     steps:
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          command_timeout: 15m
-          script: |
-            set -e
-            cd /root/devprojects/nexa-inventory
-            git fetch --all --prune
-            git checkout -B main origin/main
-            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-            docker compose -f docker-compose.prod.yml pull
-            docker compose -f docker-compose.prod.yml up -d
-            docker image prune -f
-            echo "Waiting for container to be healthy..."
-            sleep 10
-            for i in $(seq 1 27); do
-              STATUS=$(docker inspect --format='{{.State.Health.Status}}' nexa-app-prod 2>/dev/null || echo "unknown")
-              if [ "$STATUS" = "healthy" ]; then echo "Healthy!"; exit 0; fi
-              echo "Attempt $i/27: $STATUS — waiting 10s..."
-              sleep 10
-            done
-            docker logs nexa-app-prod --tail 50
-            exit 1
+      - uses: actions/checkout@v4
+      - name: Set up SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
+          printf 'Host vps\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  ServerAliveInterval 30\n' "$VPS_HOST" "$VPS_USER" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+      - name: Deliver the exact commit
+        run: |
+          git archive "$GITHUB_SHA" | ssh vps "mkdir -p /root/cutover/$GITHUB_SHA && tar -x -C /root/cutover/$GITHUB_SHA"
+      - name: Deploy on the VPS (preflight, backup, up, smoke test, auto-rollback)
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}@${{ needs.build-push.outputs.digest }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          # token goes over stdin, never on a command line
+          printf '%s\n' "$GHCR_TOKEN" | ssh vps "SHA=$GITHUB_SHA IMAGE_REF=$IMAGE_REF GHCR_USER=$GHCR_USER bash /root/cutover/$GITHUB_SHA/scripts/ops/deploy-remote.sh"
 
   health-check:
     name: Health Check
-    runs-on: ubuntu-latest
     needs: deploy
+    runs-on: ubuntu-latest
     steps:
       - name: Verify site
         run: |
           for i in $(seq 1 18); do
             CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 https://nexa-inventory.zunkireelabs.com/api/system/health/) || CODE=000
             if [ "$CODE" = "200" ]; then echo "OK (HTTP $CODE)"; exit 0; fi
-            echo "Attempt $i/18: HTTP $CODE — waiting 10s..."
+            echo "Attempt $i/18: HTTP $CODE, waiting 10s..."
             sleep 10
           done
           echo "Health check failed"

@@ -16,11 +16,12 @@
 #
 # Image: pinned by DIGEST by default (exactly what ran on the VPS at cutover time =
 # tag main-f00287079e72667c6aed14562aa6ab8ab484bbf9), overridable with NEXA_IMAGE.
-# deploy.yml is workflow_dispatch-only, so nothing deploys automatically. Until Stage 2
-# rewrites it to export NEXA_IMAGE=...:main-<sha>, a manual "Deploy to Production" run
-# will NOT update the code and must not be used for releases. Release by hand:
-#   NEXA_IMAGE=ghcr.io/zunkireelabs/pharmacy-inventory:main-<sha> \
-#     docker compose -f docker-compose.prod.yml up -d
+# deploy.yml deploys on push to main: it builds the image, delivers this exact commit to
+# /root/cutover/<sha>, writes NEXA_IMAGE=<repo>@sha256:<digest> to that folder's .env and runs
+# scripts/ops/deploy-remote.sh (preflight, backup, up -d, smoke test, auto-rollback). A manual
+# release is the same thing by hand:
+#   NEXA_IMAGE=ghcr.io/zunkireelabs/pharmacy-inventory@sha256:<digest> \
+#     docker compose -p nexa-inventory -f docker-compose.prod.yml up -d
 #
 # Project name is fixed so volume/network names never depend on the directory name.
 name: nexa-inventory
