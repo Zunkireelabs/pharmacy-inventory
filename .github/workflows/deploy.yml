@@ -69,6 +69,11 @@ jobs:
       - name: Migrate the CI database (the plugin registry reads the plugin table at startup)
         working-directory: inventree-src
         run: python3 src/backend/InvenTree/manage.py migrate --noinput
+      - name: Activate the Nexa plugin (locally it is active in the dev database; here the database is new)
+        working-directory: inventree-src
+        run: |
+          python3 src/backend/InvenTree/manage.py shell -c "from plugin.models import PluginConfig as P; P.objects.update_or_create(key='nexainventory', defaults={'name': 'NexaInventory', 'active': True}); print('active:', P.objects.get(key='nexainventory').active)"
+          python3 src/backend/InvenTree/manage.py migrate --noinput
       - name: Run tests
         working-directory: inventree-src
         run: python3 src/backend/InvenTree/manage.py test nexa_inventory -v 2
