@@ -105,8 +105,12 @@ sleep 10   # let the worker settle before the smoke test inspects it
 "$CUT/scripts/ops/smoke-test.sh"
 log "smoke test passed"
 
-# --- 4. prune old delivered commits (keep the 3 newest, never the current one) ---------
+# --- 4. deploy succeeded: nothing below may trigger a rollback
 CHANGED=0
+# point the stable ops path (used by cron) at this commit
+ln -sfn "$CUT/scripts/ops" "${OPS_LINK:-/root/nexa-ops}"
+log "ops link -> $CUT/scripts/ops"
+# prune old delivered commits: keep the 3 newest, never the current one
 find /root/cutover -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/[0-9a-f]{40}' -printf '%T@ %p\n' \
   | sort -rn | awk 'NR>3{print $2}' | while read -r d; do
       [ "$d" = "$CUT" ] && continue
