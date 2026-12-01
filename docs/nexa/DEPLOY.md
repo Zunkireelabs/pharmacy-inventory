@@ -133,3 +133,15 @@ would lose that sale: from then on only roll forward (fix on `pg-shared`, restor
 ### Notice for the shop (optional: the owner says nobody is using the system right now)
 English: "Nexa Inventory will be unavailable for about 10-20 minutes for maintenance. Please do not enter sales during this time."
 Nepali: "नेक्सा इन्भेन्टरी मर्मतका लागि करिब १०-२० मिनेट बन्द रहनेछ। कृपया यस अवधिमा बिक्री प्रविष्ट नगर्नुहोस्।"
+
+## 7. Pushing straight to the VPS (pre-launch)
+While production doubles as the test environment (test purchases only, nobody else using it), follow this on every push:
+
+1. Build the image in GitHub Actions (`.github/workflows/deploy.yml` builds and pushes to ghcr.io). The VPS only pulls and restarts. Never build the frontend or image on the VPS: the containers are memory-capped and it will run out of RAM.
+2. Deliver an exact commit, never a working tree (section 6).
+3. Run `scripts/ops/backup-nexa.sh db` immediately before each deploy. The app runs migrations on start (`INVENTREE_AUTO_UPDATE=True`), and redeploying the old image does not undo a migration.
+4. Check `free -m` before and after the deploy. Use the abort criteria and rollback commands from section 6.
+5. Tag test purchases (a known test supplier, product or note) so they can be found and removed before real use.
+6. Run the plugin tests in CI, not on a laptop (they need a Postgres that can create a temporary database).
+7. Backups are on the same host only (no off-site target yet), and `smoke-test.sh` and `ram-watch.sh` are UNTESTED: do not rely on them as a safety net.
+8. Once real stock and sales go in, stop using production for tests and set up a staging environment.
