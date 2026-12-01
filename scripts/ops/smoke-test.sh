@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# STATUS: UNTESTED. This smoke test has NOT been run against a running stack yet (written while the
-# local Docker stack could not be rebuilt: Mac disk full). Only `bash -n` and shellcheck have been run.
-# Remove this banner in the commit that adds its test evidence.
+# TESTED 2026-12-01 on the production VPS (read-only): 11/11 checks PASS; fails (exit 1) on a wrong
+# expected count and exits 2 when an EXPECT_* variable is missing.
 # Read-only smoke test of the Nexa app + worker, run on the Docker host (cutover step 8).
 # Goes through the Docker network, not the public URL (the maintenance page owns the
 # hostname while this runs). Exit 0 only if every check passes.
@@ -12,7 +11,7 @@
 # snapshot or psql) and are REQUIRED: a smoke test without expected numbers proves little.
 #
 # As read-only as it can be: the app is queried with DRF force_authenticate (no login, no
-# session row); only GET requests; no model is saved. What is NOT guaranteed read-only: the
+# session row, no API token); the views are called directly with GET requests; no model is saved. What is NOT guaranteed read-only: the
 # app itself may write on a request (for example a cache or a log row).
 #
 # Other env: APP_CONTAINER (nexa-app-prod), WORKER_CONTAINER (nexa-worker-prod),
@@ -42,17 +41,22 @@ check_eq() {  # name actual expected
 code="$(docker run --rm --network "$NETWORK" "$CURL_IMAGE" -s -o /dev/null -w '%{http_code}' --max-time 15 "http://$APP:8000/api/system/health/" 2>/dev/null)"
 check_eq "health http://$APP:8000/api/system/health/ (via network $NETWORK)" "${code:-none}" "200"
 
-# 2. the app saw no pending migrations at its last start
-mig="$(docker logs "$APP" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'There are [0-9]+ pending migrations' | tail -1 | grep -oE 'There are [0-9]+ pending migrations')"
-check_eq "last migration check in app log" "${mig:-none found}" "There are 0 pending migrations"
+# 2. no pending migrations (showmigrations is read-only; the log line "There are N pending
+#    migrations" does not exist in every InvenTree version, so the log is not used)
+plan="$(docker exec -w /home/inventree/src/backend/InvenTree -e INVENTREE_LOG_LEVEL=ERROR "$APP" python3 manage.py showmigrations --plan 2>/dev/null)"
+if [ -z "$plan" ]; then
+  bad "pending migrations: showmigrations printed nothing (cannot tell)"
+else
+  check_eq "pending migrations (showmigrations --plan)" "$(printf '%s\n' "$plan" | grep -c '\[ \]')" "0"
+fi
 
 # 3. read-only checks inside the app
 out="$(docker exec -i -w /home/inventree/src/backend/InvenTree -e INVENTREE_LOG_LEVEL=ERROR "$APP" python3 manage.py shell 2>/dev/null <<PY
 import json
 from django.contrib.auth import get_user_model
 from django.db import connection
-from django.urls import reverse
-from rest_framework.test import APIClient
+from django.urls import reverse, resolve
+from rest_framework.test import APIRequestFactory, force_authenticate
 from part.models import Part
 from stock.models import StockItem
 from nexa_inventory.models import SaleBill
@@ -68,18 +72,26 @@ emit('user', 'found' if user else 'none')
 emit('parts', Part.objects.count())
 emit('stock_items', StockItem.objects.count())
 emit('bills', SaleBill.objects.count())
+def call(name, *args):
+    # Call the resolved view function directly: AuthRequiredMiddleware (which runs before DRF)
+    # would answer 401 to a client request, and force_authenticate only works at the view level.
+    path = reverse(name, args=list(args))
+    match = resolve(path)
+    req = APIRequestFactory().get(path)
+    force_authenticate(req, user=user)
+    return match.func(req, *match.args, **match.kwargs)
+
 if user:
-    c = APIClient(); c.force_authenticate(user=user)
     bill_id = '${BILL_ID}' or (SaleBill.objects.order_by('-id').values_list('id', flat=True).first() or '')
     if bill_id:
-        r = c.get(reverse('plugin:nexainventory:bill-detail', args=[bill_id]))
+        r = call('plugin:nexainventory:bill-detail', bill_id)
         d = r.data if r.status_code == 200 else {}
         emit('bill_detail_status', r.status_code)
         emit('bill_detail_fields', 'ok' if all(d.get(k) not in (None, '') for k in ('reference', 'net_amount', 'amount_in_words')) and d.get('lines') else 'missing')
         emit('bill_reference', d.get('reference'))
     else:
         emit('bill_detail_status', 'no bill')
-    r = c.get(reverse('plugin:nexainventory:reports-expiry'))
+    r = call('plugin:nexainventory:reports-expiry')
     emit('expiry_report_status', r.status_code)
 PY
 )"

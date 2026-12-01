@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# STATUS: UNTESTED. This RAM guard has NOT been run against a running stack yet (written while the
-# local Docker stack could not be rebuilt: Mac disk full). Only `bash -n` and shellcheck have been run.
-# Remove this banner in the commit that adds its test evidence.
+# TESTED 2026-12-01 on the production VPS: normal watch exits 0; simulated low RAM stops only the
+# named container (exit 1); unreadable memory exits 3 without stopping anything.
 # RAM guard for the cutover: while a container starts up, poll available memory and stop that
 # container if it drops below the abort line. Usage: ram-watch.sh [duration_seconds]
 #   ABORT_BELOW_MB   (300)  stop the container when available RAM is below this

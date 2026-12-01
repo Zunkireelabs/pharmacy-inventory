@@ -10,8 +10,8 @@ variables with the defaults below, and never contain secrets.
 | `backup-nexa.sh data` | `tar.gz` of volume `nexa-inventory_nexa_data` excluding `static/` (regenerable, 400+ MB) |
 | `restore-test.sh [dump]` | restores a dump into scratch DB `nexa_restore_test` owned by non-superuser `nexa_app`, compares exact row counts and sequences with live, drops the scratch DB |
 | `snap.sql` | Read-only structural snapshot (exact row counts per public table, sequences, index/constraint counts, extensions) for the hosted-vs-new comparison; proven on hosted and on a rehearsal Postgres |
-| `smoke-test.sh` | UNTESTED. Read-only cutover smoke test through the Docker network: health, 0 pending migrations, counts vs `EXPECT_PARTS/EXPECT_STOCK_ITEMS/EXPECT_BILLS`, a bill-detail print payload, the expiry report, worker heartbeat |
-| `ram-watch.sh` | UNTESTED. Polls available RAM during the worker start and stops the container below `ABORT_BELOW_MB` (default 300) |
+| `smoke-test.sh` | Tested 2026-12-01 (11/11 pass on the VPS). Read-only cutover smoke test through the Docker network: health, 0 pending migrations, counts vs `EXPECT_PARTS/EXPECT_STOCK_ITEMS/EXPECT_BILLS`, a bill-detail print payload, the expiry report, worker heartbeat |
+| `ram-watch.sh` | Tested 2026-12-01 (normal, breach and error paths). Polls available RAM during the worker start and stops the container below `ABORT_BELOW_MB` (default 300) |
 | `check-health.sh` | logs `ALERT` lines for unhealthy containers, stale db backup, disk > 80%, stale off-site copy (only if configured) |
 
 Backups are owner-only: `umask 077`, directory `chmod 700`, files `chmod 600` (they contain

@@ -111,7 +111,7 @@ copy (`PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE`, `PGSSLMODE=require`) in `/ro
    it logs pending migrations or a database error, or ram-watch trips (exit 1).
 9. (2 min) Smoke test, still behind the 503 page:
    `EXPECT_PARTS=<n> EXPECT_STOCK_ITEMS=<n> EXPECT_BILLS=<n> $CUT/scripts/ops/smoke-test.sh` with the counts from step 3. Part, stock and bill counts must equal the
-   hosted snapshot taken with writes frozen. smoke-test.sh is UNTESTED: if it fails on its own mechanics rather than on a count, repeat its checks by hand
+   hosted snapshot taken with writes frozen. smoke-test.sh passed 11/11 on the VPS on 2026-12-01: if it fails on its own mechanics rather than on a count, repeat its checks by hand
    (health URL through the Docker network, counts via `manage.py shell`) before deciding. ABORT on any count mismatch or any failed check.
 10. (0.5 min) ROLLBACK DECISION POINT. Reopen only if steps 0-9 all passed: `docker compose -f $CUT/docker-compose.maintenance.yml down`; the public URL must return 200 and
     `docker logs` must show no database errors. After this point rollback is roll-forward only (see below).
@@ -143,5 +143,5 @@ While production doubles as the test environment (test purchases only, nobody el
 4. Check `free -m` before and after the deploy. Use the abort criteria and rollback commands from section 6.
 5. Tag test purchases (a known test supplier, product or note) so they can be found and removed before real use.
 6. Run the plugin tests in CI, not on a laptop (they need a Postgres that can create a temporary database).
-7. Backups are on the same host only (no off-site target yet), and `smoke-test.sh` and `ram-watch.sh` are UNTESTED: do not rely on them as a safety net.
+7. Backups are on the same host only (no off-site target yet). `smoke-test.sh` and `ram-watch.sh` were run on the VPS on 2026-12-01 and work, but they only check what they check: they do not replace a fresh backup.
 8. Once real stock and sales go in, stop using production for tests and set up a staging environment.
