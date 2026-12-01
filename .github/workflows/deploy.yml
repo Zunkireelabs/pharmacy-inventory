@@ -64,6 +64,7 @@ jobs:
         run: |
           mkdir -p "$INVENTREE_MEDIA_ROOT" "$INVENTREE_STATIC_ROOT" "$INVENTREE_BACKUP_DIR"
           pip install -r src/backend/requirements.txt
+          pip install "psycopg[binary,pool]==3.3.4"   # same Postgres driver (and version) as the production image
           pip install -e nexa_inventory_plugin
       - name: Run tests
         working-directory: inventree-src
