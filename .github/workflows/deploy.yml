@@ -7,7 +7,7 @@ name: Deploy to Production
 # See docs/nexa/DEPLOY.md section 7.
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]   # ci/** branches run the tests only (build and deploy are main-only)
     paths:
       - "inventree-src/**"
       - "docker-compose.prod.yml"
@@ -48,6 +48,7 @@ jobs:
       INVENTREE_STATIC_ROOT: ${{ github.workspace }}/_ci/static
       INVENTREE_BACKUP_DIR: ${{ github.workspace }}/_ci/backup
       INVENTREE_SITE_URL: http://localhost:8000
+      INVENTREE_PLUGINS_ENABLED: "True"
       INVENTREE_PLUGIN_TESTING_SETUP: "True"
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +72,7 @@ jobs:
   build-push:
     name: Build & Push Image
     needs: test
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -101,6 +103,7 @@ jobs:
   deploy:
     name: Deploy
     needs: build-push
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     steps:
